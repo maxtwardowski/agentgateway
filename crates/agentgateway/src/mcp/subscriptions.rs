@@ -3,8 +3,9 @@ use agent_core::strng::Strng;
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
 use rmcp::model::{
-	ErrorCode, GetMeta, RequestId, ServerJsonRpcMessage, ServerNotification, SubscriptionFilter,
-	SubscriptionsAcknowledgedNotification, SubscriptionsAcknowledgedNotificationParams,
+	ErrorCode, GetMeta, RequestId, ServerJsonRpcMessage, ServerNotification, ServerResult,
+	SubscriptionFilter, SubscriptionsAcknowledgedNotification,
+	SubscriptionsAcknowledgedNotificationParams,
 };
 use tracing::warn;
 
@@ -49,6 +50,17 @@ pub(super) fn filter_and_tag_listen_notification(
 	filter: &SubscriptionFilter,
 	subscription_id: &RequestId,
 ) -> Option<Result<ServerJsonRpcMessage, ClientError>> {
+	let message = match message {
+		// Graceful listen completion is terminal output, not an upstream ack to drop.
+		// Forward it so the downstream closes with a result instead of a synthetic stream failure.
+		ServerJsonRpcMessage::Response(mut response)
+			if matches!(&response.result, ServerResult::SubscriptionsListenResult(_)) =>
+		{
+			response.id = subscription_id.clone();
+			return Some(Ok(ServerJsonRpcMessage::Response(response)));
+		},
+		other => other,
+	};
 	let notification = match &message {
 		// Preserve upstream JSON-RPC errors so MergeStream can apply the configured failure mode.
 		ServerJsonRpcMessage::Error(_) => return Some(Ok(message)),
@@ -409,7 +421,11 @@ mod tests {
 				&sub_id,
 			)
 		});
-		let merged = MergeStream::new_without_merge(vec![(target_name, pipeline)], failure_mode);
+		let merged = MergeStream::new_subscriptions_listen(
+			vec![(target_name, pipeline)],
+			id.clone(),
+			failure_mode,
+		);
 		let body = futures::stream::once(async move { Ok(ack) }).chain(merged);
 		read_listen_frames(id, body).await
 	}
@@ -715,7 +731,7 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn listen_swallows_upstream_ack_and_response() {
+	async fn listen_forwards_graceful_listen_result() {
 		let requested_filter = SubscriptionFilter::builder()
 			.tools_list_changed()
 			.prompts_list_changed()
@@ -736,7 +752,7 @@ mod tests {
 			vec![Ok(upstream_response), Ok(prompts_list_changed())],
 			None,
 			"svc",
-			FailureMode::FailOpen,
+			FailureMode::FailClosed,
 		)
 		.await;
 		let acks = frames
@@ -745,8 +761,8 @@ mod tests {
 			.count();
 		assert_eq!(acks, 1, "only the gateway's ack should reach the client");
 		assert!(
-			frames.iter().all(|f| f["method"].is_string()),
-			"no method-less Response frame should leak"
+			frames.iter().all(|f| f.get("error").is_none()),
+			"a graceful listen result must not produce a synthetic upstream error"
 		);
 		assert_eq!(
 			frames[0]["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"],
@@ -756,10 +772,69 @@ mod tests {
 			frames[0]["params"]["notifications"],
 			serde_json::json!({"toolsListChanged": true})
 		);
+		assert_eq!(frames.len(), 2, "expected the ack and graceful completion");
 		assert_eq!(
-			frames.len(),
-			1,
-			"unacknowledged notifications must be dropped"
+			frames[1]["id"], 1,
+			"the downstream request id must replace the upstream id"
+		);
+		assert_eq!(frames[1]["result"]["resultType"], "complete");
+	}
+
+	#[tokio::test]
+	async fn listen_waits_for_other_upstreams_before_completing() {
+		let id = RequestId::Number(8);
+		let ack = synthesize_listen_ack(id.clone(), tools_filter());
+		let completion = ServerJsonRpcMessage::response(
+			SubscriptionsListenResult::complete(RequestId::Number(99)).into(),
+			RequestId::Number(99),
+		);
+		let second_completion = ServerJsonRpcMessage::response(
+			SubscriptionsListenResult::complete(RequestId::Number(100)).into(),
+			RequestId::Number(100),
+		);
+		let (tx, rx) = tokio::sync::mpsc::channel(1);
+		let merged = MergeStream::new_subscriptions_listen(
+			vec![
+				("svc-a".into(), Messages::from_results(vec![Ok(completion)])),
+				("svc-b".into(), Messages::from(rx)),
+			],
+			id.clone(),
+			FailureMode::FailClosed,
+		);
+		let mut body = Box::pin(futures::stream::once(async move { Ok(ack) }).chain(merged));
+
+		let received = body
+			.next()
+			.await
+			.expect("gateway ACK")
+			.expect("ACK must be valid");
+		assert!(matches!(received, ServerJsonRpcMessage::Notification(_)));
+		let pending = tokio::time::timeout(std::time::Duration::from_millis(50), body.next()).await;
+		assert!(
+			pending.is_err(),
+			"one healthy upstream must keep the aggregate listen open"
+		);
+
+		tx.send(second_completion)
+			.await
+			.expect("send completion from second upstream");
+		drop(tx);
+		let completion = tokio::time::timeout(std::time::Duration::from_secs(1), body.next())
+			.await
+			.expect("aggregate listen should complete after every upstream ends")
+			.expect("completion frame should be present")
+			.expect("completion frame should be valid");
+		let ServerJsonRpcMessage::Response(response) = completion else {
+			panic!("expected completion response");
+		};
+		assert_eq!(response.id, id, "completion must use the downstream ID");
+		assert!(matches!(
+			response.result,
+			ServerResult::SubscriptionsListenResult(_)
+		));
+		assert!(
+			body.next().await.is_none(),
+			"aggregate stream must end after one completion"
 		);
 	}
 
@@ -861,11 +936,12 @@ mod tests {
 			Messages::from_results(vec![Ok(upstream_error())]).filter_map_messages_result(move |msg| {
 				filter_and_tag_listen_notification(msg, None, "svc-a", &tools_filter(), &sub_id)
 			});
-		let merged = MergeStream::new_without_merge(
+		let merged = MergeStream::new_subscriptions_listen(
 			vec![
 				("svc-a".into(), rejecting),
 				("svc-b".into(), Messages::pending()),
 			],
+			id.clone(),
 			FailureMode::FailClosed,
 		);
 		let body = futures::stream::once(async move { Ok(ack) }).chain(merged);

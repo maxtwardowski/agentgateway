@@ -171,6 +171,13 @@ impl MergeStream {
 			false,
 		)
 	}
+	pub fn new_subscriptions_listen(
+		streams: Vec<(Strng, Messages)>,
+		req_id: RequestId,
+		failure_mode: FailureMode,
+	) -> Self {
+		Self::new_internal(streams, req_id, None, None, failure_mode, false)
+	}
 	pub fn new(
 		streams: Vec<(Strng, Messages)>,
 		req_id: RequestId,
@@ -329,6 +336,24 @@ impl Stream for MergeStream {
 		}
 
 		self.complete = true;
+
+		if self.merge.is_none()
+			&& let Some(index) = self.terminal_messages.iter().position(|terminal| {
+				matches!(
+					terminal,
+					Some((_, ServerResult::SubscriptionsListenResult(_)))
+				)
+			}) {
+			// Completion is a response, not a notification. Forward it after every
+			// selected listen ends instead of replacing it with a generic stream error.
+			let (_, result) = self.terminal_messages[index]
+				.take()
+				.expect("a subscriptions/listen result was selected above");
+			return Poll::Ready(Some(Ok(ServerJsonRpcMessage::response(
+				result,
+				self.req_id.clone(),
+			))));
+		}
 
 		if self.merge.is_some() {
 			if self.terminal_messages.iter().all(Option::is_none) {

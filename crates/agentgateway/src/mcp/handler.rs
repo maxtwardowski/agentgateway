@@ -1535,8 +1535,11 @@ impl Relay {
 			})
 			.collect::<Vec<_>>();
 
-		let merged =
-			mergestream::MergeStream::new_without_merge(pipelines, self.upstreams.failure_mode);
+		let merged = mergestream::MergeStream::new_subscriptions_listen(
+			pipelines,
+			id.clone(),
+			self.upstreams.failure_mode,
+		);
 		let body = futures::stream::once(async move { Ok(ack) }).chain(merged);
 
 		respond_with_guardrails(
